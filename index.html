@@ -266,6 +266,7 @@ textarea{resize:vertical;min-height:70px}
 <div id="toast-root"></div>
 <div id="print-root" class="print-report"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script>
 /* =========================================================
    CASA PLANNER — app local, sin servidor. Datos en localStorage.
@@ -296,7 +297,7 @@ function loadDB(){
 }
 let DB = loadDB();
 DB.projects.forEach(migrateProject);
-function save(){ localStorage.setItem(DB_KEY, JSON.stringify(DB)); }
+function save(){ localStorage.setItem(DB_KEY, JSON.stringify(DB)); scheduleCloudPush(); }
 
 function toast(msg){
   const root = document.getElementById('toast-root');
@@ -425,6 +426,153 @@ function route(){
 }
 window.addEventListener('hashchange', route);
 
+/* ---------------- SINCRONIZACIÓN ENTRE DISPOSITIVOS (Supabase) ---------------- */
+const SYNC_TABLE = 'casa_planner_sync';
+let syncState = {
+  url: localStorage.getItem('cpSyncUrl') || '',
+  key: localStorage.getItem('cpSyncKey') || '',
+  code: localStorage.getItem('cpSyncCode') || '',
+  client: null, channel: null,
+  status: 'off', // off | connecting | synced | error
+  lastSyncAt: null, lastError: '', pushTimer: null, lastPushedISO: null
+};
+function syncConfigured(){ return !!(syncState.url && syncState.key && syncState.code); }
+function initSyncClient(){
+  if(!syncConfigured()){ syncState.status='off'; return; }
+  if(typeof supabase==='undefined'){ syncState.status='error'; syncState.lastError='No se pudo cargar la librería de sincronización (sin conexión).'; renderSyncStatus(); return; }
+  try{ syncState.client = supabase.createClient(syncState.url, syncState.key); }
+  catch(e){ syncState.status='error'; syncState.lastError='URL o clave inválidas.'; renderSyncStatus(); return; }
+  syncState.lastPushedISO = localStorage.getItem('cpSyncLastKnownAt') || null;
+  subscribeRealtime();
+  silentInitialPull();
+}
+async function silentInitialPull(){
+  if(!syncState.client) return;
+  syncState.status='connecting'; renderSyncStatus();
+  try{
+    const {data, error} = await syncState.client.from(SYNC_TABLE).select('data,updated_at').eq('code', syncState.code).maybeSingle();
+    if(error) throw error;
+    if(data){
+      if(data.updated_at !== syncState.lastPushedISO){
+        DB = Object.assign(defaultDB(), data.data);
+        DB.projects.forEach(migrateProject);
+        localStorage.setItem(DB_KEY, JSON.stringify(DB));
+        syncState.lastPushedISO = data.updated_at;
+        localStorage.setItem('cpSyncLastKnownAt', data.updated_at);
+        applyTheme();
+        route();
+      }
+      syncState.status='synced'; syncState.lastSyncAt = new Date();
+    } else {
+      await pushToCloud();
+    }
+  }catch(e){ syncState.status='error'; syncState.lastError=e.message||'Error de conexión'; }
+  renderSyncStatus();
+}
+function saveSyncSettings(url, key, code){
+  if(syncState.channel && syncState.client){ try{ syncState.client.removeChannel(syncState.channel); }catch(e){} }
+  syncState.url=(url||'').trim(); syncState.key=(key||'').trim(); syncState.code=(code||'').trim();
+  localStorage.setItem('cpSyncUrl', syncState.url);
+  localStorage.setItem('cpSyncKey', syncState.key);
+  localStorage.setItem('cpSyncCode', syncState.code);
+  syncState.channel=null; syncState.client=null;
+  if(!syncConfigured()){ syncState.status='off'; renderSyncStatus(); toast('Sincronización desactivada'); return; }
+  initSyncClient();
+  resolveInitialSync();
+}
+async function resolveInitialSync(){
+  if(!syncState.client) return;
+  syncState.status='connecting'; renderSyncStatus();
+  try{
+    const {data, error} = await syncState.client.from(SYNC_TABLE).select('data,updated_at').eq('code', syncState.code).maybeSingle();
+    if(error) throw error;
+    if(data){ openSyncChoiceModal(data.updated_at); }
+    else { await pushToCloud(); toast('Sincronización activada: datos subidos a la nube'); }
+  }catch(e){ syncState.status='error'; syncState.lastError=e.message||'Error de conexión'; renderSyncStatus(); }
+}
+function openSyncChoiceModal(cloudUpdatedAt){
+  const when = new Date(cloudUpdatedAt).toLocaleString('es-ES');
+  openModal(`
+    <h2>Ya hay una copia en la nube con ese código</h2>
+    <p style="color:var(--ink-soft);font-size:13.5px">Última actualización en la nube: ${when}. ¿Qué quieres hacer?</p>
+    <div class="modal-actions" style="flex-direction:column;gap:8px;align-items:stretch">
+      <button class="btn primary" onclick="pullFromCloud().then(closeModal)">Cargar la copia de la nube aquí (sustituye lo de este dispositivo)</button>
+      <button class="btn" onclick="pushToCloud().then(closeModal)">Subir lo de este dispositivo (sustituye lo de la nube)</button>
+      <button class="btn ghost" onclick="closeModal()">Cancelar</button>
+    </div>
+  `);
+}
+async function pullFromCloud(){
+  if(!syncState.client) return;
+  try{
+    const {data, error} = await syncState.client.from(SYNC_TABLE).select('data,updated_at').eq('code', syncState.code).maybeSingle();
+    if(error) throw error;
+    if(data && data.data){
+      DB = Object.assign(defaultDB(), data.data);
+      DB.projects.forEach(migrateProject);
+      localStorage.setItem(DB_KEY, JSON.stringify(DB));
+      syncState.lastPushedISO = data.updated_at;
+      localStorage.setItem('cpSyncLastKnownAt', data.updated_at);
+      applyTheme();
+      syncState.status='synced'; syncState.lastSyncAt = new Date();
+      renderSyncStatus(); route();
+      toast('Datos cargados desde la nube');
+    }
+  }catch(e){ syncState.status='error'; syncState.lastError=e.message||'Error al cargar'; renderSyncStatus(); }
+}
+function scheduleCloudPush(){
+  if(!syncConfigured() || !syncState.client) return;
+  clearTimeout(syncState.pushTimer);
+  syncState.pushTimer = setTimeout(()=>pushToCloud(), 900);
+}
+async function pushToCloud(){
+  if(!syncConfigured() || !syncState.client) return;
+  syncState.status='connecting'; renderSyncStatus();
+  const stamp = nowISO();
+  try{
+    const {error} = await syncState.client.from(SYNC_TABLE).upsert({code:syncState.code, data:DB, updated_at:stamp});
+    if(error) throw error;
+    syncState.lastPushedISO = stamp;
+    localStorage.setItem('cpSyncLastKnownAt', stamp);
+    syncState.status='synced'; syncState.lastSyncAt = new Date();
+  }catch(e){ syncState.status='error'; syncState.lastError = e.message||'Error al guardar en la nube'; }
+  renderSyncStatus();
+}
+function subscribeRealtime(){
+  if(!syncState.client) return;
+  syncState.channel = syncState.client
+    .channel('cp-sync-'+syncState.code)
+    .on('postgres_changes', {event:'*', schema:'public', table:SYNC_TABLE, filter:`code=eq.${syncState.code}`}, (payload)=>{
+      const row = payload.new;
+      if(!row || (syncState.lastPushedISO && row.updated_at===syncState.lastPushedISO)) return;
+      DB = Object.assign(defaultDB(), row.data);
+      DB.projects.forEach(migrateProject);
+      localStorage.setItem(DB_KEY, JSON.stringify(DB));
+      syncState.lastPushedISO = row.updated_at;
+      localStorage.setItem('cpSyncLastKnownAt', row.updated_at);
+      applyTheme();
+      syncState.status='synced'; syncState.lastSyncAt = new Date();
+      renderSyncStatus();
+      toast('Datos actualizados desde otro dispositivo');
+      route();
+    })
+    .subscribe();
+}
+function syncStatusInfo(){
+  if(!syncConfigured()) return {dot:'⚪', text:'Sincronización no configurada'};
+  if(syncState.status==='connecting') return {dot:'🟡', text:'Sincronizando…'};
+  if(syncState.status==='error') return {dot:'🔴', text:'Error: '+(syncState.lastError||'sin conexión')};
+  if(syncState.status==='synced') return {dot:'🟢', text:'Sincronizado'+(syncState.lastSyncAt?' · '+syncState.lastSyncAt.toLocaleTimeString('es-ES'):'')};
+  return {dot:'⚪', text:'Sin sincronizar todavía'};
+}
+function renderSyncStatus(){
+  const s = syncStatusInfo();
+  const html = `<span>${s.dot}</span><span style="font-size:11.5px;color:var(--ink-soft)">${s.text}</span>`;
+  const el1 = document.getElementById('syncStatusSidebar'); if(el1) el1.innerHTML = html;
+  const el2 = document.getElementById('syncStatusSettings'); if(el2) el2.innerHTML = html;
+}
+initSyncClient();
+
 /* ---------------- ICONS (inline svg, minimal) ---------------- */
 const ICONS = {
   home: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/></svg>`,
@@ -452,6 +600,7 @@ function renderSidebar(active){
       <span>Modo oscuro</span>
       <button class="switch" onclick="toggleTheme()"></button>
     </div>
+    <div style="padding:8px 10px;display:flex;align-items:center;gap:6px" id="syncStatusSidebar"></div>
   `;
   const bn = document.getElementById('bottomnav');
   bn.innerHTML = `
@@ -491,6 +640,7 @@ function render(parts){
   else if(section==='settings'){ renderSidebar('settings'); main.innerHTML = viewSettings(); }
   else { location.hash = '#/dashboard'; }
   window.scrollTo(0,0);
+  renderSyncStatus();
 }
 
 /* ---------- DASHBOARD ---------- */
@@ -2470,10 +2620,23 @@ function removeMaterial(id){ DB.materials = DB.materials.filter(m=>m.id!==id); s
 /* ---------- SETTINGS ---------- */
 function viewSettings(){
   return `
-    <div class="pagehead"><div><div class="eyebrow">Datos locales</div><h1>Ajustes y copia de seguridad</h1><p>Todos tus datos viven únicamente en este dispositivo.</p></div></div>
+    <div class="pagehead"><div><div class="eyebrow">Datos</div><h1>Ajustes y copia de seguridad</h1><p>Tus datos viven en este dispositivo, y también en la nube si activas la sincronización.</p></div></div>
     <div class="card">
-      <h3 style="margin-top:0">Copia de seguridad</h3>
-      <p style="color:var(--ink-soft);font-size:13.5px">Exporta todos tus proyectos y materiales a un archivo. Puedes importarlo en otro dispositivo para tener la misma información.</p>
+      <h3 style="margin-top:0">Sincronización entre dispositivos</h3>
+      <p style="color:var(--ink-soft);font-size:13.5px">Conecta esta app a un proyecto gratuito de Supabase para tener los mismos datos, actualizados, en todos tus dispositivos. Rellena estos 3 campos igual en cada dispositivo.</p>
+      <div class="field"><label>Supabase URL</label><input id="sync-url" placeholder="https://xxxxxxxx.supabase.co" value="${escapeHtml(syncState.url)}"></div>
+      <div class="field"><label>Supabase anon key</label><input id="sync-key" placeholder="eyJhbGciOi..." value="${escapeHtml(syncState.key)}"></div>
+      <div class="field"><label>Código de sincronización (elige uno único, no lo compartas)</label><input id="sync-code" placeholder="ej. casa-familia-9f2k" value="${escapeHtml(syncState.code)}"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
+        <button class="btn primary" onclick="saveSyncSettings(document.getElementById('sync-url').value, document.getElementById('sync-key').value, document.getElementById('sync-code').value)">Guardar y conectar</button>
+        <button class="btn ghost" style="border:1px solid var(--line)" onclick="pushToCloud()" ${syncConfigured()?'':'disabled'}>Sincronizar ahora</button>
+        <span id="syncStatusSettings" style="display:flex;gap:6px;align-items:center"></span>
+      </div>
+      <p class="help" style="margin-top:10px">⚠️ Cualquiera que tenga estos 3 datos puede leer y modificar la información guardada con ese código. Usa un código largo y único, y no lo publiques (por ejemplo, no lo subas a tu repositorio de GitHub).</p>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">Copia de seguridad manual</h3>
+      <p style="color:var(--ink-soft);font-size:13.5px">Exporta todos tus proyectos y materiales a un archivo. Puedes importarlo en otro dispositivo, útil como respaldo aunque uses la sincronización en la nube.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn primary" onclick="exportBackup()">Exportar copia (.json)</button>
         <label class="btn">Importar copia<input type="file" accept="application/json" style="display:none" onchange="importBackup(this.files[0])"></label>
@@ -2485,7 +2648,7 @@ function viewSettings(){
     </div>
     <div class="card">
       <h3 style="margin-top:0;color:var(--brick)">Zona de riesgo</h3>
-      <p style="color:var(--ink-soft);font-size:13.5px">Elimina todos los proyectos y materiales de este dispositivo.</p>
+      <p style="color:var(--ink-soft);font-size:13.5px">Elimina todos los proyectos y materiales de este dispositivo (si tienes sincronización activada, también se subirá el borrado a la nube).</p>
       <button class="btn danger" onclick="wipeAll()">${ICONS.trash} Borrar todos los datos</button>
     </div>
   `;
